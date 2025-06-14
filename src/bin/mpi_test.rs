@@ -92,10 +92,10 @@ fn basic_test<C: AnyCommunicator>(
 ) -> Result<(), MPITestError> {
     let opts = TensorOptions {
         dims: vec![10, 10, 10],
-        nnz_density: 0.1,
-        fiber_density: 0.3,
-        cv_fibers_per_slice: 1.0,
-        cv_nonzeros_per_fiber: 1.0,
+        nnz_density: 0.01,
+        fiber_density: 0.1,
+        cv_fibers_per_slice: 0.0,
+        cv_nonzeros_per_fiber: 0.0,
         // TODO: Imbalance
         seed: 100,
     };

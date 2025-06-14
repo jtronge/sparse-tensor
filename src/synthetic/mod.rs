@@ -24,6 +24,7 @@ pub struct TensorOptions {
     /// Coefficient of variation of fibers per slice
     pub cv_fibers_per_slice: f64,
     /// Coefficient of variation of nonzeros per fiber
+    /// TODO: is this number of nonzeros per nonzero fiber or per all fibers?
     pub cv_nonzeros_per_fiber: f64,
     // TODO: Deal with imbalance
     // /// Imablance of fibers per slice
@@ -115,7 +116,11 @@ struct SliceRng {
 }
 
 impl SliceRng {
-    fn new(tensor_opts: &TensorOptions, local_start_slice: usize, local_nslices: usize) -> SliceRng {
+    fn new(
+        tensor_opts: &TensorOptions,
+        local_start_slice: usize,
+        local_nslices: usize,
+    ) -> SliceRng {
         let rngs: Vec<ChaCha8Rng> = (local_start_slice..local_start_slice+local_nslices)
             .map(|slice| ChaCha8Rng::seed_from_u64(tensor_opts.seed + slice as u64))
             .collect();
@@ -177,7 +182,11 @@ where
         fcounts_per_slice.push(count_distr.sample_count(slice_rng.rng(slice)));
     }
 
-    global_compare_with_expected_and_scale(total_fibers_requested, &mut fcounts_per_slice[..], comm);
+    global_compare_with_expected_and_scale(
+        total_fibers_requested,
+        &mut fcounts_per_slice[..],
+        comm,
+    );
 
     // Now generate random indices for the fibers
     let mut fiber_inds = vec![];
@@ -354,30 +363,45 @@ struct TensorGenerator<'a, C> {
     pub vals: Option<Vec<f64>>,
 }
 
+#[derive(Debug)]
+pub enum TensorError {
+    /// The nnz density is too low and will lead to empty slices.
+    DensityTooLow,
+}
+
 impl<'a, C> TensorGenerator<'a, C>
 where
     C: AnyCommunicator
 {
-    pub fn new(tensor_opts: TensorOptions, comm: &'a C) -> TensorGenerator<'a, C> {
+    pub fn new(tensor_opts: TensorOptions, comm: &'a C) -> Result<TensorGenerator<'a, C>, TensorError> {
         let size: usize = comm.size().try_into().expect("failed to convert size");
         let rank: usize = comm.rank().try_into().expect("failed to convert size");
 
         let slice_count = tensor_opts.dims[0];
         let slices_per_rank = slice_count / size;
         let local_start_slice = rank * slices_per_rank;
-        // Each rank gets slices_per_rank slices, with the last one getting any leftovers
-        let local_nslices = slices_per_rank + if rank == (size - 1) && size != 1 { slice_count % rank } else { 0 };
+        // Each rank gets slices_per_rank slices, with the last one getting any leftovers.
+        let local_nslices = slices_per_rank + if rank == (size - 1) && size != 1 {
+            slice_count % rank
+        } else {
+            0
+        };
         let slice_rng = SliceRng::new(&tensor_opts, local_start_slice, local_nslices);
+        // Number of desired nonzeros.
         let nnz = (tensor_opts.nnz_density * (tensor_opts.dims[0] * tensor_opts.dims[1]
-                                          * tensor_opts.dims[2]) as f64) as usize;
+                                              * tensor_opts.dims[2]) as f64) as usize;
+        if nnz < *tensor_opts.dims.iter().min().expect("failed to get min dimension") {
+            return Err(TensorError::DensityTooLow);
+        }
         let slice_count = tensor_opts.dims[0];
         let nonzero_fiber_count = (tensor_opts.fiber_density
                                    * (slice_count * tensor_opts.dims[1]) as f64) as usize;
+        // The number of nonzero fibers per slice (the X(i, :, k) fibers).
         let mean_fibers_per_slice = nonzero_fiber_count as f64 / slice_count as f64;
         let std_dev_fibers_per_slice = tensor_opts.cv_fibers_per_slice * mean_fibers_per_slice;
         let max_fibers_per_slice = tensor_opts.dims[1];
 
-        TensorGenerator {
+        Ok(TensorGenerator {
             opts: tensor_opts,
             comm,
             nnz,
@@ -395,11 +419,11 @@ where
             nonzero_indices: None,
             co: None,
             vals: None,
-        }
+        })
     }
 
     /// Compute number and indicies of fibers per slice
-    fn compute_fibers(&mut self) {
+    fn compute_fibers(&mut self) -> Result<(), TensorError> {
         let (count_fibers_per_slice, fiber_indices) = distribute_fibers_per_slice(
             self.local_start_slice,
             self.local_nslices,
@@ -415,10 +439,14 @@ where
         let _ = self.local_nonzero_fiber_count.insert(local_nonzero_fiber_count);
         let _ = self.count_fibers_per_slice.insert(count_fibers_per_slice);
         let _ = self.fiber_indices.insert(fiber_indices);
+        Ok(())
     }
 
     /// Compute nonzeros per fiber
-    fn compute_nnzs(&mut self) {
+    fn compute_nnzs(&mut self) -> Result<(), TensorError> {
+        // TODO: The error may be here in this function.
+
+
         let mean_nonzeros_per_fiber = self.nnz as f64 / self.nonzero_fiber_count as f64;
         let std_dev_nonzeros_per_fiber = self.opts.cv_nonzeros_per_fiber * mean_nonzeros_per_fiber;
         let max_nonzeros_per_fiber = self.opts.dims[2];
@@ -440,10 +468,11 @@ where
         );
         let _ = self.count_nonzeros_per_fiber.insert(count_nonzeros_per_fiber);
         let _ = self.nonzero_indices.insert(nonzero_indices);
+        Ok(())
     }
 
     /// Fill entries of the tensor.
-    fn fill_entries(&mut self) {
+    fn fill_entries(&mut self) -> Result<(), TensorError> {
         // Value distribution for entry values.
         let value_distr = Uniform::new(0.0, 1.0)
             .expect("failed to create uniform distribution for tensor values");
@@ -479,6 +508,7 @@ where
         }
         let _ = self.co.insert(co);
         let _ = self.vals.insert(vals);
+        Ok(())
     }
 }
 
@@ -491,7 +521,8 @@ pub fn gentensor<C>(tensor_opts: TensorOptions, comm: &C) -> SparseTensor
 where
     C: AnyCommunicator
 {
-    let mut generator = TensorGenerator::new(tensor_opts, comm);
+    let mut generator = TensorGenerator::new(tensor_opts, comm)
+        .expect("failed to initialize tensor generator");
     generator.compute_fibers();
     generator.compute_nnzs();
     generator.fill_entries();
