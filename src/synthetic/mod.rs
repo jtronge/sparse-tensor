@@ -181,6 +181,8 @@ where
     for slice in local_start_slice..local_start_slice + local_nslices {
         fcounts_per_slice.push(count_distr.sample_count(slice_rng.rng(slice)));
     }
+    let mut count_buf = vec![0usize; comm.size() as usize];
+    comm.all_gather_into(&fcounts_per_slice.iter().sum::<usize>(), &mut count_buf);
 
     global_compare_with_expected_and_scale(
         total_fibers_requested,
@@ -355,12 +357,6 @@ struct TensorGenerator<'a, C> {
     count_nonzeros_per_fiber: Option<Vec<usize>>,
 
     nonzero_indices: Option<Vec<Vec<usize>>>,
-
-    /// Generated tensor coordinates.
-    pub co: Option<Vec<Vec<usize>>>,
-
-    /// Generated tensor values.
-    pub vals: Option<Vec<f64>>,
 }
 
 #[derive(Debug)]
@@ -382,7 +378,7 @@ where
         let local_start_slice = rank * slices_per_rank;
         // Each rank gets slices_per_rank slices, with the last one getting any leftovers.
         let local_nslices = slices_per_rank + if rank == (size - 1) && size != 1 {
-            slice_count % rank
+            slice_count % size
         } else {
             0
         };
@@ -417,8 +413,6 @@ where
             fiber_indices: None,
             count_nonzeros_per_fiber: None,
             nonzero_indices: None,
-            co: None,
-            vals: None,
         })
     }
 
@@ -444,9 +438,6 @@ where
 
     /// Compute nonzeros per fiber
     fn compute_nnzs(&mut self) -> Result<(), TensorError> {
-        // TODO: The error may be here in this function.
-
-
         let mean_nonzeros_per_fiber = self.nnz as f64 / self.nonzero_fiber_count as f64;
         let std_dev_nonzeros_per_fiber = self.opts.cv_nonzeros_per_fiber * mean_nonzeros_per_fiber;
         let max_nonzeros_per_fiber = self.opts.dims[2];
@@ -472,7 +463,7 @@ where
     }
 
     /// Fill entries of the tensor.
-    fn fill_entries(&mut self) -> Result<(), TensorError> {
+    fn finalize(mut self) -> Result<SparseTensor, TensorError> {
         // Value distribution for entry values.
         let value_distr = Uniform::new(0.0, 1.0)
             .expect("failed to create uniform distribution for tensor values");
@@ -506,9 +497,7 @@ where
                 fiber_nnz_idx += 1;
             }
         }
-        let _ = self.co.insert(co);
-        let _ = self.vals.insert(vals);
-        Ok(())
+        Ok(SparseTensor::new(vals, co))
     }
 }
 
@@ -525,7 +514,9 @@ where
         .expect("failed to initialize tensor generator");
     generator.compute_fibers();
     generator.compute_nnzs();
-    generator.fill_entries();
+    generator
+        .finalize()
+        .expect("failed to generate sparse tensor")
 /*
 
     // Check for and remove any empty slices
@@ -540,8 +531,4 @@ where
         println!("==> sparse_tensor_generate_time={}s", now.elapsed().as_secs_f64());
     }
 */
-    SparseTensor::new(
-        generator.vals.take().expect("missing values"),
-        generator.co.take().expect("missing coordinates"),
-    )
 }

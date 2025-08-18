@@ -75,7 +75,8 @@ macro_rules! mpi_test_assert_eq {
                 if !(*left == *right) {
                     return Err(
                         MPITestError(
-                            format!("left {:?} is not equal to right {:?}", left, right)
+                            format!("{}={:?} should be equal to {}={:?}",
+                                    stringify!($left), left, stringify!($right), right)
                         )
                     );
                 }
@@ -84,7 +85,44 @@ macro_rules! mpi_test_assert_eq {
     };
 }
 
-fn basic_test<C: AnyCommunicator>(
+macro_rules! mpi_test_run {
+    ($test_name:expr, $test_fn:expr, $comm_large:expr, $comm_medium:expr, $comm_small:expr, $comm_tiny:expr) => {
+        if $comm_large.rank() == 0 {
+            print!("testing {}: ", $test_name);
+        }
+        let result = $test_fn(&$comm_large, &$comm_medium, &$comm_small, &$comm_tiny);
+        if $comm_large.rank() == 0 {
+            match result {
+                Ok(()) => println!("PASS"),
+                Err(err) => println!("\x1b[0;101mFAIL\x1b[0m: {:?}", err),
+            }
+        }
+    }
+}
+
+/// Assert greater thanmacro to return an error on comparison failure.
+///
+/// Based on built-in assert_eq macro. Displays both strinfied version of code
+/// and actual value on failure.
+macro_rules! mpi_test_assert_gt {
+    ($left:expr, $right:expr) => {
+        match (&$left, &$right) {
+            (left, right) => {
+                if !(*left > *right) {
+                    return Err(
+                        MPITestError(
+                            format!("{}={:?} should be greater than {}={:?}",
+                                    stringify!($left), left, stringify!($right), right)
+                        )
+                    );
+                }
+            }
+        }
+    };
+}
+
+
+fn basic_test_small<C: AnyCommunicator>(
     comm_large: &C,
     comm_medium: &C,
     comm_small: &C,
@@ -116,7 +154,91 @@ fn basic_test<C: AnyCommunicator>(
         comm_tiny,
     );
 
-    mpi_test_assert!(tensor_large.values.len() > 0);
+    mpi_test_assert_gt!(tensor_large.values.len(), 0);
+    mpi_test_assert_eq!(tensor_large.values, tensor_medium.values);
+    mpi_test_assert_eq!(tensor_large.co, tensor_medium.co);
+    mpi_test_assert_eq!(tensor_large.values, tensor_small.values);
+    mpi_test_assert_eq!(tensor_large.co, tensor_small.co);
+    mpi_test_assert_eq!(tensor_large.values, tensor_tiny.values);
+    mpi_test_assert_eq!(tensor_large.co, tensor_tiny.co);
+    Ok(())
+}
+
+fn basic_test_large<C: AnyCommunicator>(
+    comm_large: &C,
+    comm_medium: &C,
+    comm_small: &C,
+    comm_tiny: &C,
+) -> Result<(), MPITestError> {
+    let opts = TensorOptions {
+        dims: vec![1000, 1000, 1000],
+        nnz_density: 0.01,
+        fiber_density: 0.1,
+        cv_fibers_per_slice: 0.0,
+        cv_nonzeros_per_fiber: 0.0,
+        // TODO: Imbalance
+        seed: 100,
+    };
+    let tensor_large = all_gather_tensor(
+        gentensor(opts.clone(), comm_large),
+        comm_large,
+    );
+    let tensor_medium = all_gather_tensor(
+        gentensor(opts.clone(), comm_medium),
+        comm_medium,
+    );
+    let tensor_small = all_gather_tensor(
+        gentensor(opts.clone(), comm_small),
+        comm_small,
+    );
+    let tensor_tiny = all_gather_tensor(
+        gentensor(opts.clone(), comm_tiny),
+        comm_tiny,
+    );
+
+    mpi_test_assert_gt!(tensor_large.values.len(), 0);
+    mpi_test_assert_eq!(tensor_large.values, tensor_medium.values);
+    mpi_test_assert_eq!(tensor_large.co, tensor_medium.co);
+    mpi_test_assert_eq!(tensor_large.values, tensor_small.values);
+    mpi_test_assert_eq!(tensor_large.co, tensor_small.co);
+    mpi_test_assert_eq!(tensor_large.values, tensor_tiny.values);
+    mpi_test_assert_eq!(tensor_large.co, tensor_tiny.co);
+    Ok(())
+}
+
+fn higher_density<C: AnyCommunicator>(
+    comm_large: &C,
+    comm_medium: &C,
+    comm_small: &C,
+    comm_tiny: &C,
+) -> Result<(), MPITestError> {
+    let opts = TensorOptions {
+        dims: vec![1000, 1000, 1000],
+        nnz_density: 0.02,
+        fiber_density: 0.1,
+        cv_fibers_per_slice: 0.0,
+        cv_nonzeros_per_fiber: 0.0,
+        // TODO: Imbalance
+        seed: 100,
+    };
+    let tensor_large = all_gather_tensor(
+        gentensor(opts.clone(), comm_large),
+        comm_large,
+    );
+    let tensor_medium = all_gather_tensor(
+        gentensor(opts.clone(), comm_medium),
+        comm_medium,
+    );
+    let tensor_small = all_gather_tensor(
+        gentensor(opts.clone(), comm_small),
+        comm_small,
+    );
+    let tensor_tiny = all_gather_tensor(
+        gentensor(opts.clone(), comm_tiny),
+        comm_tiny,
+    );
+
+    mpi_test_assert_gt!(tensor_large.values.len(), 0);
     mpi_test_assert_eq!(tensor_large.values, tensor_medium.values);
     mpi_test_assert_eq!(tensor_large.co, tensor_medium.co);
     mpi_test_assert_eq!(tensor_large.values, tensor_small.values);
@@ -146,8 +268,7 @@ fn main() {
         .expect("failed to split communicator");
     assert_eq!(comm_tiny.size(), 1);
 
-    basic_test(&comm_large, &comm_medium, &comm_small, &comm_tiny)
-        .expect("failed basic test")
-
-    // TODO
+    mpi_test_run!("basic_small", basic_test_small, comm_large, comm_medium, comm_small, comm_tiny);
+    mpi_test_run!("basic_large", basic_test_large, comm_large, comm_medium, comm_small, comm_tiny);
+    mpi_test_run!("higher_density", higher_density, comm_large, comm_medium, comm_small, comm_tiny);
 }
